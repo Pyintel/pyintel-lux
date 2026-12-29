@@ -52,14 +52,18 @@ static const uint16_t crc16_table[256] LUX_PROGMEM = {
     0x6E17, 0x7E36, 0x4E55, 0x5E74, 0x2E93, 0x3EB2, 0x0ED1, 0x1EF0
 };
 
-uint16_t lux_crc16(const uint8_t *data, size_t len) {
-    uint16_t crc = 0xFFFF;
+uint16_t lux_crc16_update(uint16_t crc, const uint8_t *data, size_t len) {
+    if (!data || len == 0) return crc;
     for (size_t i = 0; i < len; i++) {
-        uint8_t index = ((crc >> 8) ^ data[i]) & 0xFF;
+        uint8_t index = (uint8_t)(((crc >> 8) ^ data[i]) & 0xFF);
         uint16_t table_val = LUX_READ_WORD_PGM(&crc16_table[index]);
-        crc = (crc << 8) ^ table_val;
+        crc = (uint16_t)((crc << 8) ^ table_val);
     }
     return crc;
+}
+
+uint16_t lux_crc16(const uint8_t *data, size_t len) {
+    return lux_crc16_update(0xFFFF, data, len);
 }
 
 /* ── Flush batch buffer to transport ─────────────────────────────────── */

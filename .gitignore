@@ -8,6 +8,8 @@ build/
 *.bin
 *.hex
 *.map
+*.exe
+tests/obj/
 
 # Python
 __pycache__/

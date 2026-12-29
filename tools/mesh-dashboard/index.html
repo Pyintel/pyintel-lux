@@ -508,7 +508,7 @@
         }
 
         function updateDashboard(data) {
-            document.getElementById("nodeCount").innerText = data.node_count || (data.peers ? data.peers.length : 0);
+            document.getElementById("nodeCount").innerText = data.node_count || (data.peers ? data.peers.filter(p => p.alive).length : 0);
             document.getElementById("totalMsgs").innerText = data.total_msgs || 0;
             document.getElementById("msgRate").innerText = data.msg_rate ? data.msg_rate.toFixed(1) : "0.0";
             document.getElementById("peerTotalLabel").innerText = (data.peers ? data.peers.length : 0) + " Nodes Total";

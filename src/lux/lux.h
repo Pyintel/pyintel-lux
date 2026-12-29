@@ -29,6 +29,9 @@ extern "C" {
 #define LUX_SYM_BORDER_LOCK      0x0007
 #define LUX_SYM_BORDER_UNLOCK    0x0008
 #define LUX_SYM_BORDER_KNOCK     0x0009
+#define LUX_SYM_AUTH_CHALLENGE   0x000A
+#define LUX_SYM_AUTH_RESPONSE    0x000B
+#define LUX_SYM_AUTH_ACK         0x000C
 
 /* ── Reserved system command IDs (Apex Studio Control) ──────────────── */
 #define LUX_CMD_PIN_MODE         0x0010
@@ -51,10 +54,14 @@ typedef enum {
 
 /* ── Status codes ────────────────────────────────────────────────────── */
 typedef enum {
-    LUX_OK           =  0,
-    LUX_ERR_NULL     = -1,
-    LUX_ERR_OVERFLOW = -2,
-    LUX_ERR_TRANSPORT= -3,
+    LUX_OK              =  0,
+    LUX_ERR_NULL        = -1,
+    LUX_ERR_OVERFLOW    = -2,
+    LUX_ERR_TRANSPORT   = -3,
+    LUX_ERR_CRC         = -4,
+    LUX_ERR_TRUNCATED   = -5,
+    LUX_ERR_UNAUTH      = -6,
+    LUX_ERR_NO_HARDWARE = -7,
 } lux_status_t;
 
 /* ── Frame header struct (maps directly onto wire bytes) ─────────────── */
@@ -116,6 +123,7 @@ lux_status_t lux_emit_f32 (lux_ctx_t *ctx, uint16_t symbol_id, float    val);
 lux_status_t lux_emit_bytes(lux_ctx_t *ctx, uint16_t symbol_id,
                              const uint8_t *data, uint8_t len);
 
+uint16_t     lux_crc16_update(uint16_t crc, const uint8_t *data, size_t len);
 uint16_t     lux_crc16(const uint8_t *data, size_t len);
 
 /* ── Convenience macros ──────────────────────────────────────────────── */

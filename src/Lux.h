@@ -12,6 +12,9 @@
 #include "lux/lux.h"
 #include "lux/mesh.h"
 #include "lux/transport.h"
+#include "lux/auth.h"
+#include "lux/failover.h"
+#include "lux/transports/transport_lora.h"
 
 class LuxClass {
 public:
@@ -46,13 +49,28 @@ public:
     uint16_t getNodeId() const { return _node_id; }
 
     /** Override this board's Node ID manually */
-    void setNodeId(uint16_t id) { _node_id = id; }
+    void setNodeId(uint16_t id) { _node_id = id; _mesh_core.node_id = id; }
 
     /** Get the 32-bit hash of the configured Network UUID */
     uint32_t getNetworkHash() const { return _net_hash; }
 
     /** Is this node running in mesh mode? */
     bool isMeshActive() const { return _mesh_active; }
+
+    /* ── PSK Challenge-Response Authentication API ───────────────────── */
+    lux_status_t    setPSK(const uint8_t *psk, size_t len);
+    lux_status_t    setPSK(const char *psk_str);
+    lux_status_t    authenticatePeer(uint16_t peer_id);
+    bool            isPeerAuthenticated(uint16_t peer_id) const;
+    lux_auth_ctx_t* getAuthContext() { return &_auth_ctx; }
+
+    /* ── Dynamic Bearer Failover & LoRa Radio API ────────────────────── */
+    lux_failover_mgr_t* getFailoverManager() { return &_failover_mgr; }
+    lux_bearer_t        getPeerBearer(uint16_t peer_id) const {
+        return lux_failover_select_bearer(&_failover_mgr, peer_id);
+    }
+    bool registerLoRaRadio(const lux_lora_radio_ops_t *ops, void *user_ctx,
+                           const lux_lora_config_t *cfg = nullptr);
 
     /* ── Mesh Messaging (Unicast & Broadcast) ────────────────────────── */
     lux_status_t send(uint16_t target_node, uint16_t symbol, uint8_t val);
@@ -182,6 +200,12 @@ private:
     uint32_t           _net_hash;
     uint16_t           _node_id;
     uint16_t           _mesh_seq;
+    lux_mesh_core_t    _mesh_core;
+    lux_auth_ctx_t     _auth_ctx;
+    bool               _auth_enabled;
+    uint8_t            _psk_buf[LUX_AUTH_MAX_PSK_LEN];
+    size_t             _psk_len;
+    lux_failover_mgr_t _failover_mgr;
     lux_transport_t   *_transports[LUX_MAX_TRANSPORTS];
     uint8_t            _transport_count;
 
@@ -205,6 +229,9 @@ private:
     void pruneDeadPeers();
     void dispatchMessage(uint16_t from_node, uint16_t symbol, const uint8_t *payload, uint8_t len);
     lux_status_t emitMeshFrame(uint16_t dst_node, uint16_t symbol, lux_payload_type_t type, const uint8_t *payload, uint8_t len);
+    lux_transport_t* findTransportById(lux_transport_id_t id) const;
+    void syncFailoverLocalAvailability();
+    void handleAuthSymbol(uint16_t src_node, uint16_t symbol, const uint8_t *payload, uint8_t len, uint32_t now_ms);
     void printDebugFrame(bool is_rx, uint16_t src, uint16_t dst, uint16_t sym, uint8_t type, const uint8_t *payload, uint8_t len, lux_transport_id_t transport_id, uint8_t hop, bool crc_ok);
 
     static lux_status_t streamWriteCallback(const uint8_t *buf, size_t len, void *ctx);

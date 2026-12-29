@@ -57,6 +57,9 @@ void setup() {
     // Initialize multi-bearer mesh engine on universal network UUID
     Lux.beginMesh(NETWORK_UUID, Serial, 115200);
 
+    // Enable verbose debug output to Serial so dashboard parses packets
+    Lux.debug(true, Serial);
+
     // Enable auto-healing with 8s watchdog
     Lux.setAutoHealing(true, 8000);
 

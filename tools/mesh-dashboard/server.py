@@ -99,17 +99,16 @@ class MeshBridge:
             time.sleep(1.5)
 
     def prune_worker(self, loop):
-        """Periodically prune nodes that haven't sent a packet in > 3.5 seconds"""
+        """Periodically prune nodes that haven't sent a packet in > 60 seconds"""
         while self.running:
-            time.sleep(0.5)
+            time.sleep(1.0)
             now = time.time()
             changed = False
             for p in self.peers.values():
-                if p["node_id"] != self.local_node_id:
-                    if now - p["last_seen"] > 3.5:
-                        if p["alive"]:
-                            p["alive"] = False
-                            changed = True
+                if now - p["last_seen"] > 60.0:
+                    if p["alive"]:
+                        p["alive"] = False
+                        changed = True
 
             if changed and self.clients:
                 payload = {
@@ -132,6 +131,10 @@ class MeshBridge:
             ser.rts = True
             self.active_serials[port] = ser
             print(f"✅ Serial connected on {port}!", flush=True)
+
+            # Request node listing from board on connect
+            time.sleep(0.5)
+            ser.write(b"\nl\n")
 
             line_buf = ""
             while self.running:
@@ -207,14 +210,11 @@ class MeshBridge:
 
             # Update peer
             if src != "0x0000":
-                if not is_rx:
-                    self.local_node_id = src
-
                 if src not in self.peers:
                     self.peers[src] = {
                         "node_id": src,
-                        "transport": "Serial+NOW+WiFi (ME)" if src == self.local_node_id else transport,
-                        "rssi": "0" if src == self.local_node_id else "-45",
+                        "transport": transport if is_rx else f"Serial ({port})",
+                        "rssi": "0" if not is_rx else "-45",
                         "uptime": 0,
                         "last_seen": time.time(),
                         "rx_count": 0,
@@ -226,6 +226,8 @@ class MeshBridge:
                 p["alive"] = True
                 if is_rx:
                     p["rx_count"] += 1
+                    if transport:
+                        p["transport"] = transport
                 else:
                     p["tx_count"] += 1
 
@@ -292,9 +294,9 @@ class MeshBridge:
                     p["last_seen"] = time.time()
                     p["alive"] = True
 
-        # Prune alive status (3.5s timeout for remote nodes)
+        # Prune alive status (60s keepalive window)
         for p in self.peers.values():
-            if p["node_id"] != self.local_node_id and (now - p["last_seen"] > 3.5):
+            if now - p["last_seen"] > 60.0:
                 p["alive"] = False
 
         # Broadcast state to WebSocket clients

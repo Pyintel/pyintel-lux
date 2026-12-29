@@ -16,7 +16,7 @@ extern "C" {
 #endif
 
 /* ── Maximum simultaneous active transports per board ────────────── */
-#define LUX_MAX_TRANSPORTS      4
+#define LUX_MAX_TRANSPORTS      6
 #define LUX_MAX_PAYLOAD_SIZE    128
 
 /* ── Transport Identifiers ───────────────────────────────────────── */
@@ -107,6 +107,10 @@ typedef struct lux_transport {
   #define LUX_HAS_WIFI_UDP   0
   #define LUX_HAS_BLE        0
   #define LUX_HAS_NRF_RADIO  0
+#endif
+
+#ifndef LUX_HAS_LORA
+  #define LUX_HAS_LORA       0
 #endif
 
 #ifdef __cplusplus

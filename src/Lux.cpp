@@ -43,6 +43,8 @@ LuxClass::LuxClass()
       _net_hash(0),
       _node_id(0x0042),
       _mesh_seq(0),
+      _auth_enabled(false),
+      _psk_len(0),
       _transport_count(0),
       _peer_count(0),
       _handler_count(0),
@@ -52,9 +54,13 @@ LuxClass::LuxClass()
       _debug_level(LUX_DEBUG_FULL),
       _last_debug_table_ms(0) {
     memset(&_ctx, 0, sizeof(_ctx));
+    memset(&_auth_ctx, 0, sizeof(_auth_ctx));
+    memset(_psk_buf, 0, sizeof(_psk_buf));
     memset(_transports, 0, sizeof(_transports));
     memset(_peers, 0, sizeof(_peers));
     memset(_handlers, 0, sizeof(_handlers));
+    lux_mesh_core_init(&_mesh_core, 0, _node_id);
+    lux_failover_init(&_failover_mgr, nullptr);
 }
 
 lux_status_t LuxClass::streamWriteCallback(const uint8_t *buf, size_t len, void *ctx) {
@@ -62,13 +68,24 @@ lux_status_t LuxClass::streamWriteCallback(const uint8_t *buf, size_t len, void 
     if (!self) return LUX_ERR_NULL;
 
     if (self->_mesh_active) {
-        // In mesh mode, emit out through all active transports
-        for (uint8_t i = 0; i < self->_transport_count; i++) {
-            if (self->_transports[i] && self->_transports[i]->is_available()) {
-                self->_transports[i]->broadcast(buf, len);
+        // Route via highest-priority available tier (ESP-NOW -> Wi-Fi UDP -> LoRa -> Serial)
+        static const lux_transport_id_t tier_order[] = {
+            LUX_TRANSPORT_ESPNOW,
+            LUX_TRANSPORT_WIFI_UDP,
+            LUX_TRANSPORT_LORA,
+            LUX_TRANSPORT_BLE,
+            LUX_TRANSPORT_NRF_RADIO,
+            LUX_TRANSPORT_SERIAL
+        };
+        for (size_t k = 0; k < sizeof(tier_order) / sizeof(tier_order[0]); k++) {
+            lux_transport_t *t = self->findTransportById(tier_order[k]);
+            if (t && t->is_available && t->is_available() && t->broadcast) {
+                if (t->broadcast(buf, len) >= 0) {
+                    return LUX_OK;
+                }
             }
         }
-        return LUX_OK;
+        return LUX_ERR_TRANSPORT;
     }
 
     if (!self->_stream) return LUX_ERR_NULL;
@@ -112,6 +129,7 @@ lux_status_t LuxClass::begin(lux_write_fn custom_write, void *ctx) {
 }
 
 lux_status_t LuxClass::beginMesh(const char *network_uuid, Stream &stream, unsigned long baud) {
+    (void)baud;
     _stream = &stream;
     lux_transport_serial_set_stream(&stream);
     return beginMesh(network_uuid, nullptr, nullptr);
@@ -124,6 +142,8 @@ lux_status_t LuxClass::beginMesh(const char *network_uuid, const char *wifi_ssid
     _mesh_active = true;
     _net_hash = lux_crc32(network_uuid);
     _node_id = lux_generate_node_id();
+    _mesh_seq = 0;
+    lux_mesh_core_init(&_mesh_core, _net_hash, _node_id);
     _transport_count = 0;
     _peer_count = 0;
 
@@ -161,10 +181,34 @@ lux_status_t LuxClass::beginMesh(const char *network_uuid, const char *wifi_ssid
 
 #if LUX_HAS_NRF_RADIO
     // 5. Register Nordic 2.4GHz Hardware Radio (BBC micro:bit / Adafruit CLUE)
-    if (lux_transport_nrf_radio.init(nullptr)) {
+    if (lux_transport_nrf_radio.init(nullptr) && _transport_count < LUX_MAX_TRANSPORTS) {
         _transports[_transport_count++] = &lux_transport_nrf_radio;
     }
 #endif
+
+    // 6. Register LoRa transport if hardware radio backend was attached
+    if (lux_transport_lora.init(nullptr) && _transport_count < LUX_MAX_TRANSPORTS) {
+        _transports[_transport_count++] = &lux_transport_lora;
+    }
+
+    // 7. Initialize Connection Manager (Dynamic Bearer Failover)
+    lux_failover_init(&_failover_mgr, nullptr);
+    syncFailoverLocalAvailability();
+
+    // 8. Initialize Zero-Heap PSK Challenge-Response Auth
+    uint64_t seed = ((uint64_t)micros() << 32) ^ ((uint64_t)_node_id << 16) ^ (uint64_t)_net_hash;
+    if (seed == 0) seed = 0x517CC1B727220A95ULL;
+    if (_psk_len > 0) {
+        lux_auth_init(&_auth_ctx, _node_id, _net_hash, _psk_buf, _psk_len, seed);
+    } else {
+        size_t uuid_len = strlen(network_uuid);
+        if (uuid_len > LUX_AUTH_MAX_PSK_LEN) uuid_len = LUX_AUTH_MAX_PSK_LEN;
+        if (uuid_len > 0) {
+            lux_auth_init(&_auth_ctx, _node_id, _net_hash,
+                          (const uint8_t *)network_uuid, uuid_len, seed);
+        }
+    }
+    _auth_enabled = _auth_ctx.psk_set;
 
     lux_status_t status = lux_init(&_ctx, streamWriteCallback, this, arduinoMicrosSource);
     if (status != LUX_OK) return status;
@@ -180,60 +224,260 @@ lux_status_t LuxClass::beginMesh(const char *network_uuid, const char *wifi_ssid
     return LUX_OK;
 }
 
-/* ── Mesh Frame Packing & Emission ────────────────────────────────── */
-lux_status_t LuxClass::emitMeshFrame(uint16_t dst_node, uint16_t symbol, lux_payload_type_t type, const uint8_t *payload, uint8_t len) {
-    if (!_is_initialized) return LUX_ERR_NULL;
+/* ── PSK Authentication & Failover Helper Methods ─────────────────── */
+lux_status_t LuxClass::setPSK(const uint8_t *psk, size_t len) {
+    if (!psk || len == 0 || len > LUX_AUTH_MAX_PSK_LEN) return LUX_ERR_NULL;
+    memcpy(_psk_buf, psk, len);
+    _psk_len = len;
+    uint64_t seed = ((uint64_t)micros() << 32) ^ ((uint64_t)_node_id << 16) ^ (uint64_t)_net_hash;
+    if (seed == 0) seed = 0x517CC1B727220A95ULL;
+    lux_auth_result_t r = lux_auth_init(&_auth_ctx, _node_id, _net_hash, _psk_buf, _psk_len, seed);
+    _auth_enabled = (r == LUX_AUTH_OK);
+    return (r == LUX_AUTH_OK) ? LUX_OK : LUX_ERR_UNAUTH;
+}
 
-    uint8_t packet[LUX_MAX_PAYLOAD_SIZE + LUX_MESH_HEADER_SIZE + LUX_HEADER_SIZE];
+lux_status_t LuxClass::setPSK(const char *psk_str) {
+    if (!psk_str) return LUX_ERR_NULL;
+    return setPSK((const uint8_t *)psk_str, strlen(psk_str));
+}
 
-    // 1. Pack 12-byte Mesh Envelope
-    lux_mesh_envelope_t *env = (lux_mesh_envelope_t *)packet;
-    env->sync[0]    = LUX_MESH_SYNC_0;
-    env->sync[1]    = LUX_MESH_SYNC_1;
-    env->net_hash   = _net_hash;
-    env->src_node   = _node_id;
-    env->dst_node   = dst_node;
-    env->hop_count  = LUX_DEFAULT_HOP_LIMIT;
-    env->flags      = 0;
-
-    // 2. Pack 14-byte Inner Lux Frame
-    lux_frame_header_t *inner = (lux_frame_header_t *)(packet + LUX_MESH_HEADER_SIZE);
-    inner->sync[0]       = LUX_SYNC_0;
-    inner->sync[1]       = LUX_SYNC_1;
-    inner->seq_num       = _mesh_seq++;
-    inner->symbol_id     = symbol;
-    inner->timestamp_us  = micros();
-    inner->payload_type  = (uint8_t)type;
-    inner->payload_len   = len;
-
-    // Compute CRC16 over inner header [0..11]
-    inner->crc16 = lux_crc16((const uint8_t *)inner, 12);
-
-    // 3. Copy Payload
-    if (payload && len > 0) {
-        memcpy(packet + LUX_MESH_HEADER_SIZE + LUX_HEADER_SIZE, payload, len);
+lux_status_t LuxClass::authenticatePeer(uint16_t peer_id) {
+    if (!_is_initialized || !_auth_enabled) return LUX_ERR_UNAUTH;
+    if (peer_id == LUX_NODE_INVALID || peer_id == LUX_NODE_BROADCAST || peer_id == _node_id) {
+        return LUX_ERR_NULL;
     }
 
-    size_t total_len = LUX_MESH_HEADER_SIZE + LUX_HEADER_SIZE + len;
+    lux_auth_challenge_t chal;
+    if (lux_auth_create_challenge(&_auth_ctx, peer_id, millis(), &chal) != LUX_AUTH_OK) {
+        return LUX_ERR_UNAUTH;
+    }
 
-    // 4. Emit through all available active transports
+    uint8_t wire[LUX_AUTH_CHALLENGE_WIRE_SIZE];
+    size_t wire_len = lux_auth_encode_challenge(&chal, wire, sizeof(wire));
+    if (wire_len == 0) return LUX_ERR_OVERFLOW;
+
+    return emitMeshFrame(peer_id, LUX_SYM_AUTH_CHALLENGE, LUX_TYPE_BYTES, wire, (uint8_t)wire_len);
+}
+
+bool LuxClass::isPeerAuthenticated(uint16_t peer_id) const {
+    if (!_auth_enabled) return true;
+    return lux_auth_is_authenticated(&_auth_ctx, peer_id, millis());
+}
+
+bool LuxClass::registerLoRaRadio(const lux_lora_radio_ops_t *ops, void *user_ctx,
+                                 const lux_lora_config_t *cfg) {
+    lux_lora_register_radio(ops, user_ctx);
+    lux_lora_config_t local_cfg = cfg ? *cfg : lux_lora_default_config();
+    local_cfg.radio_ops = ops;
+    local_cfg.radio_ctx = user_ctx;
+
+    if (!lux_transport_lora.init(&local_cfg)) {
+        syncFailoverLocalAvailability();
+        return false;
+    }
+
+    if (!findTransportById(LUX_TRANSPORT_LORA) && _transport_count < LUX_MAX_TRANSPORTS) {
+        _transports[_transport_count++] = &lux_transport_lora;
+    }
+    syncFailoverLocalAvailability();
+    return true;
+}
+
+lux_transport_t* LuxClass::findTransportById(lux_transport_id_t id) const {
     for (uint8_t i = 0; i < _transport_count; i++) {
-        if (_transports[i] && _transports[i]->is_available()) {
-            if (dst_node == LUX_NODE_BROADCAST) {
-                _transports[i]->broadcast(packet, total_len);
-            } else {
-                _transports[i]->send(packet, total_len, dst_node);
+        if (_transports[i] && _transports[i]->id == id) {
+            return _transports[i];
+        }
+    }
+    return nullptr;
+}
+
+void LuxClass::syncFailoverLocalAvailability() {
+    lux_transport_t *t_esp  = findTransportById(LUX_TRANSPORT_ESPNOW);
+    lux_transport_t *t_wifi = findTransportById(LUX_TRANSPORT_WIFI_UDP);
+    lux_transport_t *t_lora = findTransportById(LUX_TRANSPORT_LORA);
+
+    bool esp_up  = (t_esp  && t_esp->is_available  && t_esp->is_available());
+    bool wifi_up = (t_wifi && t_wifi->is_available && t_wifi->is_available());
+    bool lora_up = (t_lora && t_lora->is_available && t_lora->is_available());
+    lux_failover_set_local_availability(&_failover_mgr, esp_up, wifi_up, lora_up);
+}
+
+void LuxClass::handleAuthSymbol(uint16_t src_node, uint16_t symbol,
+                                const uint8_t *payload, uint8_t len, uint32_t now_ms) {
+    if (!_auth_enabled) return;
+
+    if (symbol == LUX_SYM_AUTH_CHALLENGE) {
+        lux_auth_challenge_t chal;
+        if (!payload || !lux_auth_decode_challenge(payload, len, &chal)) return;
+        if (chal.target_id != _node_id && chal.target_id != LUX_NODE_BROADCAST) return;
+
+        lux_auth_response_t resp;
+        if (lux_auth_respond_challenge(&_auth_ctx, &chal, &resp) != LUX_AUTH_OK) return;
+
+        uint8_t wire[LUX_AUTH_RESPONSE_WIRE_SIZE];
+        size_t wire_len = lux_auth_encode_response(&resp, wire, sizeof(wire));
+        if (wire_len > 0) {
+            emitMeshFrame(src_node, LUX_SYM_AUTH_RESPONSE, LUX_TYPE_BYTES, wire, (uint8_t)wire_len);
+        }
+
+        // Mutual authentication: challenge the peer back if not already authenticated or pending
+        const lux_auth_peer_t *ap = lux_auth_find_peer(&_auth_ctx, src_node);
+        if (!lux_auth_is_authenticated(&_auth_ctx, src_node, now_ms) &&
+            (!ap || !ap->has_pending_challenge)) {
+            authenticatePeer(src_node);
+        }
+    } else if (symbol == LUX_SYM_AUTH_RESPONSE) {
+        lux_auth_response_t resp;
+        if (!payload || !lux_auth_decode_response(payload, len, &resp)) return;
+
+        lux_auth_result_t vr = lux_auth_verify_response(&_auth_ctx, &resp, now_ms);
+        if (vr == LUX_AUTH_OK) {
+            uint8_t ok_flag = 1;
+            emitMeshFrame(src_node, LUX_SYM_AUTH_ACK, LUX_TYPE_U8, &ok_flag, 1);
+            if (_debug_enabled && _debug_stream) {
+                _debug_stream->print(F("[AUTH OK] Peer 0x"));
+                _debug_stream->println(src_node, HEX);
+            }
+        } else if (_debug_enabled && _debug_stream) {
+            _debug_stream->print(F("[AUTH REJECT] Peer 0x"));
+            _debug_stream->print(src_node, HEX);
+            _debug_stream->print(F(" err="));
+            _debug_stream->println((int)vr);
+        }
+    }
+}
+
+/* ── Mesh Frame Packing & Tiered Failover Emission ────────────────── */
+static bool isDiscoveryOrHandshakeSymbol(uint16_t sym) {
+    return sym == LUX_SYM_HEARTBEAT ||
+           sym == LUX_SYM_BORDER_KNOCK ||
+           sym == LUX_SYM_AUTH_CHALLENGE ||
+           sym == LUX_SYM_AUTH_RESPONSE ||
+           sym == LUX_SYM_AUTH_ACK;
+}
+
+lux_status_t LuxClass::emitMeshFrame(uint16_t dst_node, uint16_t symbol, lux_payload_type_t type, const uint8_t *payload, uint8_t len) {
+    if (!_is_initialized) return LUX_ERR_NULL;
+    if (len > LUX_MAX_PAYLOAD_SIZE) return LUX_ERR_OVERFLOW;
+    if (len > 0 && !payload) return LUX_ERR_NULL;
+
+    uint32_t now = millis();
+
+    // Enforce PSK authentication before sending unicast data or privileged commands
+    if (_auth_enabled && dst_node != LUX_NODE_BROADCAST && !isDiscoveryOrHandshakeSymbol(symbol)) {
+        if (!lux_auth_is_authenticated(&_auth_ctx, dst_node, now)) {
+            const lux_auth_peer_t *ap = lux_auth_find_peer(&_auth_ctx, dst_node);
+            if (!ap || !ap->has_pending_challenge) {
+                authenticatePeer(dst_node);
+            }
+            return LUX_ERR_UNAUTH;
+        }
+    }
+
+    uint8_t packet[LUX_MESH_MAX_PACKET_SIZE];
+    uint16_t seq = _mesh_seq++;
+    _mesh_core.seq_counter = _mesh_seq;
+
+    size_t total_len = lux_mesh_pack_frame(
+        packet, sizeof(packet),
+        _net_hash,
+        _node_id,
+        dst_node,
+        LUX_DEFAULT_HOP_LIMIT,
+        0,
+        seq,
+        symbol,
+        micros(),
+        (uint8_t)type,
+        payload,
+        len
+    );
+    if (total_len == 0) return LUX_ERR_OVERFLOW;
+
+    bool sent = false;
+    lux_transport_id_t used_transport = LUX_TRANSPORT_UNKNOWN;
+
+    if (dst_node != LUX_NODE_BROADCAST) {
+        // Unicast: route via Connection Manager's selected bearer (Tier 1 ESP-NOW -> Tier 2 Wi-Fi UDP -> Tier 3 LoRa)
+        lux_bearer_t selected = lux_failover_select_bearer(&_failover_mgr, dst_node);
+        if (selected != LUX_BEARER_NONE) {
+            lux_transport_t *t = findTransportById(lux_bearer_to_transport(selected));
+            if (t && t->is_available && t->is_available() && t->send) {
+                if (t->send(packet, total_len, dst_node) >= 0) {
+                    sent = true;
+                    used_transport = t->id;
+                }
+            }
+        }
+
+        // Ordered tier fallback if peer not yet in failover table or selected bearer unavailable
+        if (!sent) {
+            static const lux_transport_id_t tier_order[] = {
+                LUX_TRANSPORT_ESPNOW,
+                LUX_TRANSPORT_WIFI_UDP,
+                LUX_TRANSPORT_LORA,
+                LUX_TRANSPORT_BLE,
+                LUX_TRANSPORT_NRF_RADIO,
+                LUX_TRANSPORT_SERIAL
+            };
+            for (size_t k = 0; k < sizeof(tier_order) / sizeof(tier_order[0]); k++) {
+                lux_transport_t *t = findTransportById(tier_order[k]);
+                if (t && t->is_available && t->is_available() && t->send) {
+                    if (t->send(packet, total_len, dst_node) >= 0) {
+                        sent = true;
+                        used_transport = t->id;
+                        break;
+                    }
+                }
+            }
+        }
+    } else if (symbol == LUX_SYM_HEARTBEAT ||
+               symbol == LUX_SYM_BORDER_KNOCK ||
+               symbol == LUX_SYM_BORDER_LOCK ||
+               symbol == LUX_SYM_BORDER_UNLOCK) {
+        // Discovery / heartbeat / border control broadcasts span active bearers so
+        // peers observe per-bearer RSSI for failover and hysteresis promotion
+        for (uint8_t i = 0; i < _transport_count; i++) {
+            if (_transports[i] && _transports[i]->is_available && _transports[i]->is_available() &&
+                _transports[i]->broadcast) {
+                if (_transports[i]->broadcast(packet, total_len) >= 0) {
+                    sent = true;
+                    if (used_transport == LUX_TRANSPORT_UNKNOWN) {
+                        used_transport = _transports[i]->id;
+                    }
+                }
+            }
+        }
+    } else {
+        // General broadcast data: use highest-priority available tier (no blind flooding)
+        static const lux_transport_id_t tier_order[] = {
+            LUX_TRANSPORT_ESPNOW,
+            LUX_TRANSPORT_WIFI_UDP,
+            LUX_TRANSPORT_LORA,
+            LUX_TRANSPORT_BLE,
+            LUX_TRANSPORT_NRF_RADIO,
+            LUX_TRANSPORT_SERIAL
+        };
+        for (size_t k = 0; k < sizeof(tier_order) / sizeof(tier_order[0]); k++) {
+            lux_transport_t *t = findTransportById(tier_order[k]);
+            if (t && t->is_available && t->is_available() && t->broadcast) {
+                if (t->broadcast(packet, total_len) >= 0) {
+                    sent = true;
+                    used_transport = t->id;
+                    break;
+                }
             }
         }
     }
 
-    // 5. Debug Monitor Logging
+    // Debug Monitor Logging
     if (_debug_enabled && _debug_stream && _debug_level >= LUX_DEBUG_TRAFFIC) {
-        printDebugFrame(false, _node_id, dst_node, symbol, type, payload, len,
-                        LUX_TRANSPORT_SERIAL, env->hop_count, true);
+        printDebugFrame(false, _node_id, dst_node, symbol, (uint8_t)type, payload, len,
+                        used_transport, LUX_DEFAULT_HOP_LIMIT, true);
     }
 
-    return LUX_OK;
+    return sent ? LUX_OK : LUX_ERR_TRANSPORT;
 }
 
 /* ── Typed Mesh Send & Broadcast ─────────────────────────────────── */
@@ -486,6 +730,7 @@ void LuxClass::debug(bool enable, Stream &output) {
 }
 
 void LuxClass::printDebugFrame(bool is_rx, uint16_t src, uint16_t dst, uint16_t sym, uint8_t type, const uint8_t *payload, uint8_t len, lux_transport_id_t transport_id, uint8_t hop, bool crc_ok) {
+    (void)transport_id;
     if (!_debug_stream) return;
 
     _debug_stream->print(is_rx ? F("← RX ") : F("→ TX "));
@@ -563,108 +808,150 @@ lux_status_t LuxClass::tick() {
         flush();
     }
 
-    // 3. Multi-Transport Ingestion Loop
-    uint8_t rx_buf[LUX_MAX_PAYLOAD_SIZE + LUX_MESH_HEADER_SIZE + LUX_HEADER_SIZE];
+    // 3. Multi-Transport Ingestion Loop (via Canonical Mesh Core + Auth + Failover)
+    uint8_t rx_buf[LUX_MESH_MAX_PACKET_SIZE];
 
     for (uint8_t i = 0; i < _transport_count; i++) {
         if (!_transports[i] || !_transports[i]->is_available()) continue;
 
         uint16_t src_node = 0;
         int received_bytes = _transports[i]->receive(rx_buf, sizeof(rx_buf), &src_node);
+        if (received_bytes <= 0 || (size_t)received_bytes > sizeof(rx_buf)) continue;
 
-        if (received_bytes >= (int)(LUX_MESH_HEADER_SIZE + LUX_HEADER_SIZE)) {
-            // Check for Mesh frame
-            if (rx_buf[0] == LUX_MESH_SYNC_0 && rx_buf[1] == LUX_MESH_SYNC_1) {
-                lux_mesh_envelope_t *env = (lux_mesh_envelope_t *)rx_buf;
+        lux_mesh_parsed_frame_t parsed;
+        lux_mesh_frame_status_t frame_status = LUX_FRAME_OK;
+        uint8_t action = lux_mesh_core_process_rx(
+            &_mesh_core, rx_buf, (size_t)received_bytes, now, &parsed, &frame_status
+        );
 
-                // Validate Network UUID hash
-                if (env->net_hash != _net_hash) {
-                    continue; // Belongs to a different mesh network
-                }
+        if (frame_status == LUX_FRAME_ERR_CRC && _debug_enabled && _debug_stream) {
+            _debug_stream->println(F("[CRC ERROR] Full-frame CRC-16 mismatch"));
+        }
+        if (action == LUX_INGEST_DROP) continue;
 
-                lux_frame_header_t *inner = (lux_frame_header_t *)(rx_buf + LUX_MESH_HEADER_SIZE);
+        _last_peer_packet_ms = now;
+        const uint8_t *payload_ptr = parsed.payload;
+        uint8_t payload_len = parsed.payload_len;
 
-                // Verify CRC-16 of inner header
-                uint16_t computed_crc = lux_crc16((const uint8_t *)inner, 12);
-                bool crc_ok = (computed_crc == inner->crc16);
+        // Capture real per-packet RSSI and learn ESP-NOW unicast MAC
+        int8_t pkt_rssi = _transports[i]->get_rssi ? _transports[i]->get_rssi() : 0;
+#if LUX_HAS_ESPNOW
+        if (_transports[i]->id == LUX_TRANSPORT_ESPNOW) {
+            pkt_rssi = lux_espnow_get_last_rssi();
+            uint8_t src_mac[6] = {0};
+            if (!lux_espnow_has_peer(parsed.env.src_node) && lux_espnow_get_last_src_mac(src_mac)) {
+                lux_espnow_register_peer(parsed.env.src_node, src_mac, nullptr, 0);
+            }
+        }
+#endif
 
-                if (!crc_ok) {
+        // Update peer table & Connection Manager (Failover State Machine)
+        uint32_t peer_uptime = 0;
+        if (parsed.inner.symbol_id == LUX_SYM_HEARTBEAT &&
+            parsed.inner.payload_type == LUX_TYPE_U32 &&
+            payload_ptr && payload_len >= 4) {
+            peer_uptime = (uint32_t)payload_ptr[0] | ((uint32_t)payload_ptr[1] << 8) |
+                          ((uint32_t)payload_ptr[2] << 16) | ((uint32_t)payload_ptr[3] << 24);
+        }
+        updatePeer(parsed.env.src_node, _transports[i]->id, pkt_rssi, peer_uptime);
+
+        lux_bearer_t rx_bearer = lux_transport_to_bearer(_transports[i]->id);
+        if (rx_bearer != LUX_BEARER_NONE) {
+            lux_failover_on_heartbeat(&_failover_mgr, parsed.env.src_node, rx_bearer, pkt_rssi, now);
+        }
+
+        // Debug print
+        if (_debug_enabled && _debug_stream && _debug_level >= LUX_DEBUG_TRAFFIC) {
+            printDebugFrame(true, parsed.env.src_node, parsed.env.dst_node, parsed.inner.symbol_id,
+                            parsed.inner.payload_type, payload_ptr, payload_len,
+                            _transports[i]->id, parsed.env.hop_count, true);
+        }
+
+        // Deliver to local handlers if addressed to us or broadcast
+        if (action & LUX_INGEST_LOCAL) {
+            uint16_t sym = parsed.inner.symbol_id;
+
+            // 3a. Auth handshake frames are always processed by the handshake engine
+            if (sym == LUX_SYM_AUTH_CHALLENGE ||
+                sym == LUX_SYM_AUTH_RESPONSE ||
+                sym == LUX_SYM_AUTH_ACK) {
+                handleAuthSymbol(parsed.env.src_node, sym, payload_ptr, payload_len, now);
+            } else if (sym == LUX_SYM_HEARTBEAT || sym == LUX_SYM_BORDER_KNOCK) {
+                // Discovery / straggler knock: trigger challenge if peer not yet authenticated
+                if (sym == LUX_SYM_BORDER_KNOCK && _border_locked) {
+                    unlockBorder();
+                    _auto_seal_deadline_ms = now + 6000;
                     if (_debug_enabled && _debug_stream) {
-                        _debug_stream->print(F("[CRC ERROR] from Node 0x"));
-                        _debug_stream->println(env->src_node, HEX);
+                        _debug_stream->println(F("🚪 [RENDEZVOUS WINDOW OPENED] Admitting new node for 6s."));
                     }
-                    continue;
                 }
-
-                _last_peer_packet_ms = now;
-                uint8_t *payload_ptr = rx_buf + LUX_MESH_HEADER_SIZE + LUX_HEADER_SIZE;
-                uint8_t payload_len = inner->payload_len;
-
-                // Update peer table
-                uint32_t peer_uptime = 0;
-                if (inner->symbol_id == LUX_SYM_HEARTBEAT && inner->payload_type == LUX_TYPE_U32 && payload_len >= 4) {
-                    peer_uptime = (uint32_t)payload_ptr[0] | ((uint32_t)payload_ptr[1] << 8) |
-                                  ((uint32_t)payload_ptr[2] << 16) | ((uint32_t)payload_ptr[3] << 24);
+                if (_auth_enabled && !lux_auth_is_authenticated(&_auth_ctx, parsed.env.src_node, now)) {
+                    const lux_auth_peer_t *ap = lux_auth_find_peer(&_auth_ctx, parsed.env.src_node);
+                    if (!ap || !ap->has_pending_challenge) {
+                        authenticatePeer(parsed.env.src_node);
+                    }
+                } else {
+                    dispatchMessage(parsed.env.src_node, sym, payload_ptr, payload_len);
                 }
-                updatePeer(env->src_node, _transports[i]->id, _transports[i]->get_rssi(), peer_uptime);
-
-                // Debug print
-                if (_debug_enabled && _debug_stream && _debug_level >= LUX_DEBUG_TRAFFIC) {
-                    printDebugFrame(true, env->src_node, env->dst_node, inner->symbol_id,
-                                    inner->payload_type, payload_ptr, payload_len,
-                                    _transports[i]->id, env->hop_count, crc_ok);
-                }
-
-                // Deliver to local handlers if addressed to us or broadcast
-                if (env->dst_node == _node_id || env->dst_node == LUX_NODE_BROADCAST) {
-                    // System Border Lock / Unlock Handlers
-                    if (inner->symbol_id == LUX_SYM_BORDER_LOCK && !_border_locked) {
+            } else {
+                // 3b. Authorization gate: reject unauthenticated data & BORDER_LOCK / BORDER_UNLOCK
+                if (_auth_enabled &&
+                    lux_auth_authorize_symbol(&_auth_ctx, parsed.env.src_node, sym, now) != LUX_AUTH_OK) {
+                    const lux_auth_peer_t *ap = lux_auth_find_peer(&_auth_ctx, parsed.env.src_node);
+                    if (!ap || !ap->has_pending_challenge) {
+                        authenticatePeer(parsed.env.src_node);
+                    }
+                    if (_debug_enabled && _debug_stream) {
+                        _debug_stream->print(F("[UNAUTH DROP] Peer 0x"));
+                        _debug_stream->print(parsed.env.src_node, HEX);
+                        _debug_stream->print(F(" sym=0x"));
+                        _debug_stream->println(sym, HEX);
+                    }
+                } else {
+                    // Authenticated BORDER_LOCK / BORDER_UNLOCK & user data dispatch
+                    if (sym == LUX_SYM_BORDER_LOCK && !_border_locked) {
                         _border_locked = true;
-                        // Power down unused transports
                         uint8_t active_mask = 0;
                         for (uint8_t p = 0; p < _peer_count; p++) {
                             if (_peers[p].alive) active_mask |= _peers[p].transports;
                         }
                         active_mask |= LUX_FLAG_TRANSPORT_SERIAL;
                         for (uint8_t t = 0; t < _transport_count; t++) {
-                            if (_transports[t] && !(active_mask & (1 << _transports[t]->id))) {
+                            if (_transports[t] && !(active_mask & (1U << _transports[t]->id))) {
                                 if (_transports[t]->deinit) _transports[t]->deinit();
                             }
                         }
-                    } else if (inner->symbol_id == LUX_SYM_BORDER_UNLOCK && _border_locked) {
+                        syncFailoverLocalAvailability();
+                    } else if (sym == LUX_SYM_BORDER_UNLOCK && _border_locked) {
                         _border_locked = false;
                         for (uint8_t t = 0; t < _transport_count; t++) {
                             if (_transports[t] && _transports[t]->init) _transports[t]->init(nullptr);
                         }
-                    } else if (inner->symbol_id == LUX_SYM_BORDER_KNOCK) {
-                        // Straggler join knock received: open 6-second rendezvous window
-                        if (_border_locked) {
-                            unlockBorder();
-                            _auto_seal_deadline_ms = now + 6000;
-                            if (_debug_enabled && _debug_stream) {
-                                _debug_stream->println(F("🚪 [RENDEZVOUS WINDOW OPENED] Admitting new node for 6s."));
-                            }
-                        }
+                        syncFailoverLocalAvailability();
                     }
 
-                    dispatchMessage(env->src_node, inner->symbol_id, payload_ptr, payload_len);
+                    dispatchMessage(parsed.env.src_node, sym, payload_ptr, payload_len);
                 }
+            }
+        }
 
-                // Multi-hop relay: if not addressed to us and hop limit remaining, retransmit
-                if (env->dst_node != _node_id && env->dst_node != LUX_NODE_BROADCAST && env->hop_count > 0) {
-                    env->hop_count--;
-                    for (uint8_t j = 0; j < _transport_count; j++) {
-                        if (j != i && _transports[j] && _transports[j]->is_available()) {
-                            _transports[j]->broadcast(rx_buf, (size_t)received_bytes);
-                        }
-                    }
+        // Multi-hop relay: hop_count already decremented & CRC-16 updated by canonical core
+        if (action & LUX_INGEST_RELAY) {
+            for (uint8_t j = 0; j < _transport_count; j++) {
+                if (j != i && _transports[j] && _transports[j]->is_available()) {
+                    _transports[j]->broadcast(rx_buf, parsed.total_len);
                 }
             }
         }
     }
 
-    // 4. Prune dead peers
+    // 4. Prune dead peers, expire stale auth sessions, and tick failover state machine
     pruneDeadPeers();
+    if (_auth_enabled) {
+        lux_auth_prune_expired(&_auth_ctx, now);
+    }
+    syncFailoverLocalAvailability();
+    lux_failover_tick(&_failover_mgr, now);
 
     // 5. Periodic Full Debug Status Table
     if (_debug_enabled && _debug_stream && _debug_level == LUX_DEBUG_FULL && (now - _last_debug_table_ms >= 5000)) {
@@ -676,45 +963,69 @@ lux_status_t LuxClass::tick() {
 }
 
 lux_status_t LuxClass::relayRawMeshFrame(const uint8_t *frame_data, size_t len, lux_transport_id_t incoming_transport) {
-    if (!frame_data || len < (LUX_MESH_HEADER_SIZE + LUX_HEADER_SIZE)) return LUX_ERR_NULL;
+    if (!frame_data) return LUX_ERR_NULL;
+    if (len < LUX_MESH_MIN_PACKET_SIZE) return LUX_ERR_TRUNCATED;
+    if (len > LUX_MESH_MAX_PACKET_SIZE) return LUX_ERR_OVERFLOW;
 
-    // Validate sync bytes
-    if (frame_data[0] != LUX_MESH_SYNC_0 || frame_data[1] != LUX_MESH_SYNC_1) return LUX_ERR_TRANSPORT;
+    uint8_t relay_buf[LUX_MESH_MAX_PACKET_SIZE];
+    memcpy(relay_buf, frame_data, len);
 
-    lux_mesh_envelope_t *env = (lux_mesh_envelope_t *)frame_data;
-    if (env->net_hash != _net_hash) return LUX_OK; // Filtered
+    lux_mesh_parsed_frame_t parsed;
+    lux_mesh_frame_status_t frame_status = LUX_FRAME_OK;
+    uint8_t action = lux_mesh_core_process_rx(
+        &_mesh_core, relay_buf, len, millis(), &parsed, &frame_status
+    );
 
-    lux_frame_header_t *inner = (lux_frame_header_t *)(frame_data + LUX_MESH_HEADER_SIZE);
-    uint16_t computed_crc = lux_crc16((const uint8_t *)inner, 12);
-    bool crc_ok = (computed_crc == inner->crc16);
-    if (!crc_ok) return LUX_ERR_TRANSPORT;
+    if (frame_status == LUX_FRAME_ERR_CRC) return LUX_ERR_CRC;
+    if (frame_status == LUX_FRAME_ERR_TRUNCATED || frame_status == LUX_FRAME_ERR_TOO_SHORT) return LUX_ERR_TRUNCATED;
+    if (frame_status != LUX_FRAME_OK) return LUX_ERR_TRANSPORT;
+    if (action == LUX_INGEST_DROP) return LUX_OK; // Filtered by net_hash, loop, or dedup
 
-    uint8_t *payload_ptr = (uint8_t *)(frame_data + LUX_MESH_HEADER_SIZE + LUX_HEADER_SIZE);
-    uint8_t payload_len = inner->payload_len;
+    const uint8_t *payload_ptr = parsed.payload;
+    uint8_t payload_len = parsed.payload_len;
 
     // 1. Update peer table for the originating wired node (Pico / Uno)
     uint32_t peer_uptime = 0;
-    if (inner->symbol_id == LUX_SYM_HEARTBEAT && inner->payload_type == LUX_TYPE_U32 && payload_len >= 4) {
+    if (parsed.inner.symbol_id == LUX_SYM_HEARTBEAT &&
+        parsed.inner.payload_type == LUX_TYPE_U32 &&
+        payload_ptr && payload_len >= 4) {
         peer_uptime = (uint32_t)payload_ptr[0] | ((uint32_t)payload_ptr[1] << 8) |
                       ((uint32_t)payload_ptr[2] << 16) | ((uint32_t)payload_ptr[3] << 24);
     }
-    updatePeer(env->src_node, LUX_TRANSPORT_SERIAL, 0, peer_uptime);
+    updatePeer(parsed.env.src_node, incoming_transport, 0, peer_uptime);
 
     // 2. Print debug stream to PC USB Serial
     if (_debug_enabled && _debug_stream) {
-        printDebugFrame(true, env->src_node, env->dst_node, inner->symbol_id, inner->payload_type,
-                        payload_ptr, payload_len, incoming_transport, env->hop_count, crc_ok);
+        printDebugFrame(true, parsed.env.src_node, parsed.env.dst_node,
+                        parsed.inner.symbol_id, parsed.inner.payload_type,
+                        payload_ptr, payload_len, incoming_transport,
+                        parsed.env.hop_count, true);
     }
 
-    // 3. Forward the intact raw envelope over wireless transports (ESP-NOW / Wi-Fi UDP)
-    for (uint8_t i = 0; i < _transport_count; i++) {
-        if (_transports[i] && _transports[i]->id != incoming_transport && _transports[i]->is_available()) {
-            _transports[i]->send(frame_data, len, env->dst_node);
+    // 3. Forward updated envelope over alternate transports if relay permitted
+    if (action & LUX_INGEST_RELAY) {
+        for (uint8_t i = 0; i < _transport_count; i++) {
+            if (_transports[i] && _transports[i]->id != incoming_transport && _transports[i]->is_available()) {
+                if (parsed.env.dst_node == LUX_NODE_BROADCAST) {
+                    _transports[i]->broadcast(relay_buf, parsed.total_len);
+                } else {
+                    _transports[i]->send(relay_buf, parsed.total_len, parsed.env.dst_node);
+                }
+            }
         }
     }
 
-    // 4. Dispatch to registered local handlers
-    dispatchMessage(env->src_node, inner->symbol_id, payload_ptr, payload_len);
+    // 4. Dispatch to registered local handlers (enforcing auth gate when enabled)
+    if (action & LUX_INGEST_LOCAL) {
+        uint32_t now = millis();
+        uint16_t sym = parsed.inner.symbol_id;
+        if (sym == LUX_SYM_AUTH_CHALLENGE || sym == LUX_SYM_AUTH_RESPONSE || sym == LUX_SYM_AUTH_ACK) {
+            handleAuthSymbol(parsed.env.src_node, sym, payload_ptr, payload_len, now);
+        } else if (!_auth_enabled ||
+                   lux_auth_authorize_symbol(&_auth_ctx, parsed.env.src_node, sym, now) == LUX_AUTH_OK) {
+            dispatchMessage(parsed.env.src_node, sym, payload_ptr, payload_len);
+        }
+    }
 
     return LUX_OK;
 }
