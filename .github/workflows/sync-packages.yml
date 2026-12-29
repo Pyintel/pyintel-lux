@@ -1,0 +1,165 @@
+name: Sync Package Repositories
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to set in library.properties / library.json (e.g. 0.3.0). Defaults to library.properties version.'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  sync-packages:
+    name: Mirror src/ to Arduino & PlatformIO repos
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Verify LUX_SYNC_TOKEN secret is configured
+        env:
+          LUX_SYNC_TOKEN: ${{ secrets.LUX_SYNC_TOKEN }}
+        shell: bash
+        run: |
+          if [ -z "${LUX_SYNC_TOKEN:-}" ]; then
+            echo "::error::LUX_SYNC_TOKEN secret is not set. Configure a repository secret named LUX_SYNC_TOKEN with Contents read/write access to Pyintel/pyintel-lux-arduino and Pyintel/pyintel-lux-platformio to sync package repositories."
+            exit 1
+          fi
+
+      - name: Checkout source repository (pyintel-lux)
+        uses: actions/checkout@v4
+        with:
+          path: source
+          persist-credentials: false
+
+      - name: Resolve and validate target version
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          SOURCE_SHA: ${{ github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "push" ]; then
+            VERSION="${REF_NAME#v}"
+          elif [ -n "${INPUT_VERSION:-}" ]; then
+            VERSION="${INPUT_VERSION#v}"
+          else
+            VERSION="$(grep -E '^version=' source/library.properties | head -n 1 | cut -d= -f2- | tr -d '\r' | xargs)"
+          fi
+
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Resolved version '$VERSION' is invalid. Expected semver format such as 0.3.0 or 0.3.0-rc.1."
+            exit 1
+          fi
+
+          echo "Resolved package version: $VERSION"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${SOURCE_SHA:0:7}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout Pyintel/pyintel-lux-arduino
+        uses: actions/checkout@v4
+        with:
+          repository: Pyintel/pyintel-lux-arduino
+          ref: main
+          path: target-arduino
+          token: ${{ secrets.LUX_SYNC_TOKEN }}
+
+      - name: Checkout Pyintel/pyintel-lux-platformio
+        uses: actions/checkout@v4
+        with:
+          repository: Pyintel/pyintel-lux-platformio
+          ref: main
+          path: target-platformio
+          token: ${{ secrets.LUX_SYNC_TOKEN }}
+
+      - name: Mirror src/ and update version in pyintel-lux-arduino
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          SHORT_SHA: ${{ steps.meta.outputs.short_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          rsync -a --delete source/src/ target-arduino/src/
+
+          python3 - <<'PY'
+          import os
+          import re
+
+          path = "target-arduino/library.properties"
+          version = os.environ["VERSION"]
+
+          with open(path, "r", encoding="utf-8", newline="") as f:
+              text = f.read()
+
+          new_text, count = re.subn(
+              r"^version=[^\r\n]*",
+              f"version={version}",
+              text,
+              count=1,
+              flags=re.MULTILINE,
+          )
+          if count != 1:
+              raise SystemExit(f"Expected exactly 1 version= line in {path}, matched {count}")
+
+          with open(path, "w", encoding="utf-8", newline="") as f:
+              f.write(new_text)
+          PY
+
+          cd target-arduino
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if [ -z "$(git status --porcelain)" ]; then
+            echo "No changes to sync for Pyintel/pyintel-lux-arduino (already at v${VERSION})."
+            exit 0
+          fi
+
+          git add src library.properties
+          git commit -m "chore: sync src/ from pyintel-lux@${SHORT_SHA} (v${VERSION})"
+          git push origin main
+
+      - name: Mirror src/ and update version in pyintel-lux-platformio
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          SHORT_SHA: ${{ steps.meta.outputs.short_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          rsync -a --delete source/src/ target-platformio/src/
+
+          python3 - <<'PY'
+          import json
+          import os
+
+          path = "target-platformio/library.json"
+          version = os.environ["VERSION"]
+
+          with open(path, "r", encoding="utf-8") as f:
+              data = json.load(f)
+
+          data["version"] = version
+
+          with open(path, "w", encoding="utf-8") as f:
+              json.dump(data, f, indent=2, ensure_ascii=False)
+              f.write("\n")
+          PY
+
+          cd target-platformio
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if [ -z "$(git status --porcelain)" ]; then
+            echo "No changes to sync for Pyintel/pyintel-lux-platformio (already at v${VERSION})."
+            exit 0
+          fi
+
+          git add src library.json
+          git commit -m "chore: sync src/ from pyintel-lux@${SHORT_SHA} (v${VERSION})"
+          git push origin main

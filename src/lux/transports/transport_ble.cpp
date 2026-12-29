@@ -15,7 +15,18 @@
 #if defined(ESP32)
 #include <sdkconfig.h>
 #include <Arduino.h>
-#if defined(CONFIG_BLUEDROID_ENABLED)
+#if !defined(LUX_ESP32_USE_BLUEDROID) && defined(__has_include)
+  #if __has_include(<NimBLEDevice.h>)
+    #define LUX_ESP32_USE_NIMBLE_ARDUINO 1
+  #endif
+#endif
+#if defined(LUX_ESP32_USE_NIMBLE_ARDUINO)
+#include <NimBLEDevice.h>
+#include <NimBLEScan.h>
+#include <NimBLEAdvertising.h>
+#include <NimBLEAdvertisementData.h>
+#include <NimBLEAdvertisedDevice.h>
+#elif defined(CONFIG_BLUEDROID_ENABLED)
 #include <esp_gap_ble_api.h>
 #include <BLEDevice.h>
 #include <BLEScan.h>
@@ -536,15 +547,51 @@ static void ble_deinit(void) {
 
 /* =========================================================================
    2. ESP32 & ESP32-S3 (Zero-Heap Raw GAP Advertising + Critical-Section RX)
-      Supports both Bluedroid (Arduino-ESP32 v2/v3) and NimBLE (ESP32-S3 v3).
+      Prefers NimBLE-Arduino 2.x when installed (unless LUX_ESP32_USE_BLUEDROID
+      is defined); falls back transparently to Bluedroid or IDF NimBLE.
    ========================================================================= */
-#elif defined(ESP32) && (defined(CONFIG_BLUEDROID_ENABLED) || defined(CONFIG_NIMBLE_ENABLED))
+#elif defined(ESP32) && (defined(LUX_ESP32_USE_NIMBLE_ARDUINO) || defined(CONFIG_BLUEDROID_ENABLED) || defined(CONFIG_NIMBLE_ENABLED))
 
 static bool s_esp32_ble_initialized = false;
 static uint8_t s_esp32_tx_msg_id = 0u;
 static lux_ble_reassembler_t s_esp32_reassembler;
 static lux_ble_rx_queue_t s_esp32_rx_queue;
-#if defined(CONFIG_BLUEDROID_ENABLED)
+#if defined(LUX_ESP32_USE_NIMBLE_ARDUINO)
+static NimBLEScan *s_nimble_scan = nullptr;
+static NimBLEAdvertising *s_nimble_adv = nullptr;
+
+class LuxNimBLEScanCallbacks : public NimBLEScanCallbacks {
+    void onResult(const NimBLEAdvertisedDevice *advertisedDevice) override {
+        if (!advertisedDevice) return;
+        const std::vector<uint8_t> &payload = advertisedDevice->getPayload();
+        if (payload.empty()) return;
+
+        const uint8_t *frag = nullptr;
+        size_t frag_len = lux_ble_extract_adv_fragment(payload.data(), payload.size(), &frag);
+        if (!frag || frag_len == 0u) return;
+
+        const uint8_t *native_addr = advertisedDevice->getAddress().getVal();
+        uint16_t sender_tag = native_addr ? hash_ble_addr6(native_addr) : 0u;
+        int8_t rssi = advertisedDevice->getRSSI();
+
+        uint8_t assembled[LUX_BLE_MAX_FRAME_SIZE];
+        size_t assembled_len = 0u;
+        lux_ble_reasm_status_t st = LUX_BLE_REASM_INVALID;
+
+        portENTER_CRITICAL(&s_ble_mux);
+        st = lux_ble_reassembler_feed(
+            &s_esp32_reassembler, sender_tag, frag, frag_len,
+            millis(), assembled, sizeof(assembled), &assembled_len);
+        portEXIT_CRITICAL(&s_ble_mux);
+
+        if (st == LUX_BLE_REASM_COMPLETE && assembled_len > 0u) {
+            (void)lux_ble_rx_queue_push(&s_esp32_rx_queue, assembled, assembled_len, rssi);
+        }
+    }
+};
+
+static LuxNimBLEScanCallbacks s_nimble_scan_callbacks;
+#elif defined(CONFIG_BLUEDROID_ENABLED)
 static BLEScan *s_ble_scan = nullptr;
 static volatile bool s_ble_scan_active = false;
 static esp_ble_adv_params_t s_esp32_adv_params;
@@ -634,9 +681,29 @@ static bool ble_init(void *config) {
     lux_ble_reassembler_init(&s_esp32_reassembler);
     lux_ble_rx_queue_init(&s_esp32_rx_queue);
 
+#if defined(LUX_ESP32_USE_NIMBLE_ARDUINO)
+    if (!NimBLEDevice::init("Lux-ESP32")) return false;
+
+    s_nimble_adv = NimBLEDevice::getAdvertising();
+    s_nimble_scan = NimBLEDevice::getScan();
+    if (!s_nimble_adv || !s_nimble_scan) return false;
+
+    s_nimble_adv->setConnectableMode(BLE_GAP_CONN_MODE_NON);
+    s_nimble_adv->setDiscoverableMode(BLE_GAP_DISC_MODE_GEN);
+    s_nimble_adv->setMinInterval(0x20u); /* 20 ms */
+    s_nimble_adv->setMaxInterval(0x28u); /* 25 ms */
+    s_nimble_adv->enableScanResponse(false);
+
+    /* wantDuplicates=true (receive all fragments), maxResults=0 (callback-only) */
+    s_nimble_scan->setScanCallbacks(&s_nimble_scan_callbacks, true);
+    s_nimble_scan->setActiveScan(false);
+    s_nimble_scan->setInterval(50);  /* ms */
+    s_nimble_scan->setWindow(49);    /* ms */
+    s_nimble_scan->setMaxResults(0);
+    (void)s_nimble_scan->start(0, false, true);
+#elif defined(CONFIG_BLUEDROID_ENABLED)
     BLEDevice::init("Lux-ESP32");
 
-#if defined(CONFIG_BLUEDROID_ENABLED)
     memset(&s_esp32_adv_params, 0, sizeof(s_esp32_adv_params));
     s_esp32_adv_params.adv_int_min       = 0x20u; /* 20 ms */
     s_esp32_adv_params.adv_int_max       = 0x28u; /* 25 ms */
@@ -659,6 +726,8 @@ static bool ble_init(void *config) {
         s_ble_scan_active = false;
     }
 #else
+    BLEDevice::init("Lux-ESP32");
+
     if (ble_hs_id_infer_auto(0, &s_nimble_own_addr_type) != 0) {
         s_nimble_own_addr_type = BLE_OWN_ADDR_PUBLIC;
     }
@@ -713,7 +782,20 @@ static int ble_broadcast(const uint8_t *buf, size_t len) {
                 frag_pdu, frag_len, raw_adv, sizeof(raw_adv));
             if (adv_len == 0u) return -1;
 
-#if defined(CONFIG_BLUEDROID_ENABLED)
+#if defined(LUX_ESP32_USE_NIMBLE_ARDUINO)
+            if (!s_nimble_adv) return -1;
+            NimBLEAdvertisementData adv_data;
+            if (!adv_data.addData(raw_adv, adv_len)) {
+                return -1;
+            }
+            (void)s_nimble_adv->stop();
+            if (!s_nimble_adv->setAdvertisementData(adv_data)) {
+                return -1;
+            }
+            if (!s_nimble_adv->start(0)) {
+                return -1;
+            }
+#elif defined(CONFIG_BLUEDROID_ENABLED)
             (void)esp_ble_gap_stop_advertising();
             if (esp_ble_gap_config_adv_data_raw(raw_adv, (uint32_t)adv_len) != ESP_OK) {
                 return -1;
@@ -737,7 +819,11 @@ static int ble_broadcast(const uint8_t *buf, size_t len) {
     }
 
     /* Stop advertising after last fragment so TX does not starve RX scanning */
-#if defined(CONFIG_BLUEDROID_ENABLED)
+#if defined(LUX_ESP32_USE_NIMBLE_ARDUINO)
+    if (s_nimble_adv) {
+        (void)s_nimble_adv->stop();
+    }
+#elif defined(CONFIG_BLUEDROID_ENABLED)
     (void)esp_ble_gap_stop_advertising();
 #else
     (void)ble_gap_adv_stop();
@@ -754,7 +840,11 @@ static int ble_send(const uint8_t *buf, size_t len, uint16_t dst_node) {
 static int ble_receive(uint8_t *buf, size_t max_len, uint16_t *src_node) {
     if (!s_esp32_ble_initialized || !buf || max_len == 0u) return 0;
 
-#if defined(CONFIG_BLUEDROID_ENABLED)
+#if defined(LUX_ESP32_USE_NIMBLE_ARDUINO)
+    if (s_nimble_scan && !s_nimble_scan->isScanning()) {
+        (void)s_nimble_scan->start(0, false, true);
+    }
+#elif defined(CONFIG_BLUEDROID_ENABLED)
     /* Immediately restart non-blocking 1s async scan with 0ms gap */
     if (s_ble_scan && !s_ble_scan_active) {
         s_ble_scan_active = true;
@@ -789,18 +879,30 @@ static int8_t ble_get_rssi(void) {
 
 static void ble_deinit(void) {
     if (s_esp32_ble_initialized) {
-#if defined(CONFIG_BLUEDROID_ENABLED)
+#if defined(LUX_ESP32_USE_NIMBLE_ARDUINO)
+        if (s_nimble_scan) {
+            (void)s_nimble_scan->stop();
+            s_nimble_scan->clearResults();
+            s_nimble_scan = nullptr;
+        }
+        if (s_nimble_adv) {
+            (void)s_nimble_adv->stop();
+            s_nimble_adv = nullptr;
+        }
+        NimBLEDevice::deinit(false);
+#elif defined(CONFIG_BLUEDROID_ENABLED)
         if (s_ble_scan) {
             s_ble_scan->stop();
             s_ble_scan->clearResults();
         }
         (void)esp_ble_gap_stop_advertising();
         s_ble_scan_active = false;
+        BLEDevice::deinit(false);
 #else
         (void)ble_gap_disc_cancel();
         (void)ble_gap_adv_stop();
-#endif
         BLEDevice::deinit(false);
+#endif
         portENTER_CRITICAL(&s_ble_mux);
         lux_ble_reassembler_init(&s_esp32_reassembler);
         portEXIT_CRITICAL(&s_ble_mux);

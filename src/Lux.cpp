@@ -59,8 +59,11 @@ LuxClass::LuxClass()
     memset(_transports, 0, sizeof(_transports));
     memset(_peers, 0, sizeof(_peers));
     memset(_handlers, 0, sizeof(_handlers));
+    memset(_qos_cb_slots, 0, sizeof(_qos_cb_slots));
     lux_mesh_core_init(&_mesh_core, 0, _node_id);
     lux_failover_init(&_failover_mgr, nullptr);
+    lux_frag_reasm_init(&_frag_reasm, LUX_FRAG_DEFAULT_TIMEOUT_MS);
+    lux_qos_init(&_qos_mgr, nullptr, qosEmitCallback, this, qosCompleteCallback, this);
 }
 
 lux_status_t LuxClass::streamWriteCallback(const uint8_t *buf, size_t len, void *ctx) {
@@ -191,9 +194,13 @@ lux_status_t LuxClass::beginMesh(const char *network_uuid, const char *wifi_ssid
         _transports[_transport_count++] = &lux_transport_lora;
     }
 
-    // 7. Initialize Connection Manager (Dynamic Bearer Failover)
+    // 7. Initialize Connection Manager (Dynamic Bearer Failover), Fragmentation & QoS
     lux_failover_init(&_failover_mgr, nullptr);
     syncFailoverLocalAvailability();
+    lux_frag_reasm_init(&_frag_reasm, LUX_FRAG_DEFAULT_TIMEOUT_MS);
+    memset(_qos_cb_slots, 0, sizeof(_qos_cb_slots));
+    lux_qos_config_t saved_qos_cfg = _qos_mgr.config;
+    lux_qos_init(&_qos_mgr, &saved_qos_cfg, qosEmitCallback, this, qosCompleteCallback, this);
 
     // 8. Initialize Zero-Heap PSK Challenge-Response Auth
     uint64_t seed = ((uint64_t)micros() << 32) ^ ((uint64_t)_node_id << 16) ^ (uint64_t)_net_hash;
@@ -301,6 +308,228 @@ void LuxClass::syncFailoverLocalAvailability() {
     bool wifi_up = (t_wifi && t_wifi->is_available && t_wifi->is_available());
     bool lora_up = (t_lora && t_lora->is_available && t_lora->is_available());
     lux_failover_set_local_availability(&_failover_mgr, esp_up, wifi_up, lora_up);
+}
+
+/* ── Reliable Delivery (QoS ACK_RETRY + Fragmentation) ────────────── */
+uint16_t LuxClass::effectiveFragMtu(lux_transport_id_t id) const {
+    if (id == LUX_TRANSPORT_BLE) {
+        return LUX_FRAG_MTU_BLE;
+    }
+    return LUX_MAX_PAYLOAD_SIZE; /* 128B matches lux_mesh_pack_frame payload cap */
+}
+
+lux_transport_id_t LuxClass::selectUnicastTransport(uint16_t dst_node, const uint8_t *packet, size_t total_len) const {
+    lux_bearer_t selected = lux_failover_select_bearer(&_failover_mgr, dst_node);
+    if (selected != LUX_BEARER_NONE) {
+        lux_transport_t *t = findTransportById(lux_bearer_to_transport(selected));
+        if (t && t->is_available && t->is_available() && t->send) {
+            if (t->send(packet, total_len, dst_node) >= 0) {
+                return t->id;
+            }
+        }
+    }
+
+    static const lux_transport_id_t tier_order[] = {
+        LUX_TRANSPORT_ESPNOW,
+        LUX_TRANSPORT_WIFI_UDP,
+        LUX_TRANSPORT_LORA,
+        LUX_TRANSPORT_BLE,
+        LUX_TRANSPORT_NRF_RADIO,
+        LUX_TRANSPORT_SERIAL
+    };
+    for (size_t k = 0; k < sizeof(tier_order) / sizeof(tier_order[0]); k++) {
+        lux_transport_t *t = findTransportById(tier_order[k]);
+        if (t && t->is_available && t->is_available() && t->send) {
+            if (t->send(packet, total_len, dst_node) >= 0) {
+                return t->id;
+            }
+        }
+    }
+    return LUX_TRANSPORT_UNKNOWN;
+}
+
+void LuxClass::sendQosAck(uint16_t target_node, uint16_t seq_num) {
+    if (!_is_initialized || target_node == LUX_NODE_INVALID || target_node == LUX_NODE_BROADCAST) {
+        return;
+    }
+    lux_qos_ack_t ack;
+    ack.target_peer = target_node;
+    ack.seq_num     = seq_num;
+    ack.status      = LUX_QOS_ACK_STATUS_OK;
+
+    uint8_t wire[LUX_QOS_ACK_PAYLOAD_SIZE];
+    size_t wire_len = lux_qos_serialize_ack(&ack, wire, sizeof(wire));
+    if (wire_len == 0u) return;
+
+    uint8_t packet[LUX_MESH_MAX_PACKET_SIZE];
+    uint16_t ack_tx_seq = _mesh_seq++;
+    _mesh_core.seq_counter = _mesh_seq;
+    size_t total_len = lux_mesh_pack_frame(
+        packet, sizeof(packet),
+        _net_hash, _node_id, target_node,
+        LUX_DEFAULT_HOP_LIMIT, 0u,
+        ack_tx_seq, LUX_SYM_QOS_ACK, micros(),
+        (uint8_t)LUX_TYPE_BYTES, wire, (uint8_t)wire_len
+    );
+    if (total_len > 0u) {
+        (void)selectUnicastTransport(target_node, packet, total_len);
+    }
+}
+
+bool LuxClass::qosEmitCallback(uint16_t dst_peer, uint16_t seq_num, lux_qos_t qos,
+                               const uint8_t *frame, size_t frame_len, void *user_ctx) {
+    (void)qos;
+    LuxClass *self = (LuxClass *)user_ctx;
+    if (!self || !frame || frame_len < 2u) return false;
+
+    uint8_t tag = frame[0];
+    if (tag == 0x00u) {
+        /* Single pre-packed mesh frame */
+        return self->selectUnicastTransport(dst_peer, frame + 1u, frame_len - 1u) != LUX_TRANSPORT_UNKNOWN;
+    }
+    if (tag == 0x01u && frame_len >= 4u) {
+        /* Fragmented payload: [0x01, orig_sym_lo, orig_sym_hi, data...] */
+        const uint8_t *msg = frame + 1u;
+        size_t msg_len = frame_len - 1u;
+        lux_bearer_t b = lux_failover_select_bearer(&self->_failover_mgr, dst_peer);
+        lux_transport_id_t tid = (b != LUX_BEARER_NONE) ? lux_bearer_to_transport(b) : LUX_TRANSPORT_ESPNOW;
+        uint16_t mtu = self->effectiveFragMtu(tid);
+        uint8_t frag_cnt = lux_frag_count(msg_len, mtu);
+        if (frag_cnt == 0u) return false;
+
+        bool any_sent = false;
+        for (uint8_t idx = 0u; idx < frag_cnt; idx++) {
+            uint8_t frag_pdu[LUX_MAX_PAYLOAD_SIZE];
+            size_t pdu_len = lux_frag_encode_one(msg, msg_len, seq_num, idx, mtu, frag_pdu, sizeof(frag_pdu));
+            if (pdu_len == 0u) return false;
+
+            bool is_last = ((uint8_t)(idx + 1u) == frag_cnt);
+            uint8_t env_flags = is_last ? LUX_MESH_FLAG_ACK_REQ : 0u;
+            uint16_t fseq = is_last ? seq_num : self->_mesh_seq++;
+            self->_mesh_core.seq_counter = self->_mesh_seq;
+
+            uint8_t packet[LUX_MESH_MAX_PACKET_SIZE];
+            size_t total_len = lux_mesh_pack_frame(
+                packet, sizeof(packet),
+                self->_net_hash, self->_node_id, dst_peer,
+                LUX_DEFAULT_HOP_LIMIT, env_flags,
+                fseq, LUX_SYM_FRAG, micros(),
+                (uint8_t)LUX_TYPE_BYTES, frag_pdu, (uint8_t)pdu_len
+            );
+            if (total_len == 0u) return false;
+            if (self->selectUnicastTransport(dst_peer, packet, total_len) != LUX_TRANSPORT_UNKNOWN) {
+                any_sent = true;
+            }
+        }
+        return any_sent;
+    }
+    return false;
+}
+
+void LuxClass::qosCompleteCallback(uint16_t dst_peer, uint16_t seq_num,
+                                   lux_qos_result_t result, uint8_t attempts, void *user_ctx) {
+    LuxClass *self = (LuxClass *)user_ctx;
+    if (!self) return;
+
+    lux_qos_done_cb_t cb = nullptr;
+    void *ctx = nullptr;
+    for (size_t i = 0u; i < LUX_QOS_MAX_INFLIGHT; i++) {
+        if (self->_qos_cb_slots[i].in_use &&
+            self->_qos_cb_slots[i].dst_peer == dst_peer &&
+            self->_qos_cb_slots[i].seq_num == seq_num) {
+            cb = self->_qos_cb_slots[i].cb;
+            ctx = self->_qos_cb_slots[i].ctx;
+            memset(&self->_qos_cb_slots[i], 0, sizeof(self->_qos_cb_slots[i]));
+            break;
+        }
+    }
+    if (cb) {
+        cb(dst_peer, seq_num, result, attempts, ctx);
+    }
+}
+
+void LuxClass::setQosConfig(const lux_qos_config_t &cfg) {
+    lux_qos_set_config(&_qos_mgr, &cfg);
+}
+
+lux_status_t LuxClass::sendReliable(uint16_t target_node,
+                                    uint16_t symbol,
+                                    const uint8_t *data,
+                                    uint16_t len,
+                                    lux_qos_done_cb_t cb,
+                                    void *cb_ctx) {
+    if (!_is_initialized) return LUX_ERR_NULL;
+    if (target_node == LUX_NODE_INVALID || target_node == LUX_NODE_BROADCAST) return LUX_ERR_NULL;
+    if (len > 0u && !data) return LUX_ERR_NULL;
+    if (len > (LUX_QOS_MAX_FRAME_SIZE - 3u)) return LUX_ERR_OVERFLOW;
+
+    uint32_t now = millis();
+    if (_auth_enabled && !lux_auth_is_authenticated(&_auth_ctx, target_node, now)) {
+        const lux_auth_peer_t *ap = lux_auth_find_peer(&_auth_ctx, target_node);
+        if (!ap || !ap->has_pending_challenge) {
+            authenticatePeer(target_node);
+        }
+        return LUX_ERR_UNAUTH;
+    }
+
+    uint16_t seq = _mesh_seq++;
+    _mesh_core.seq_counter = _mesh_seq;
+
+    int cb_idx = -1;
+    if (cb) {
+        for (size_t i = 0u; i < LUX_QOS_MAX_INFLIGHT; i++) {
+            if (!_qos_cb_slots[i].in_use) {
+                _qos_cb_slots[i].in_use   = true;
+                _qos_cb_slots[i].dst_peer = target_node;
+                _qos_cb_slots[i].seq_num  = seq;
+                _qos_cb_slots[i].cb       = cb;
+                _qos_cb_slots[i].ctx      = cb_ctx;
+                cb_idx = (int)i;
+                break;
+            }
+        }
+        if (cb_idx < 0) return LUX_ERR_OVERFLOW;
+    }
+
+    lux_bearer_t b = lux_failover_select_bearer(&_failover_mgr, target_node);
+    lux_transport_id_t tid = (b != LUX_BEARER_NONE) ? lux_bearer_to_transport(b) : LUX_TRANSPORT_ESPNOW;
+    uint16_t mtu = effectiveFragMtu(tid);
+    uint16_t chunk_cap = lux_frag_chunk_size(mtu);
+    bool needs_frag = (len > chunk_cap) || (len > LUX_MAX_PAYLOAD_SIZE);
+
+    uint8_t tagged[LUX_QOS_MAX_FRAME_SIZE];
+    size_t tagged_len = 0u;
+
+    if (!needs_frag) {
+        tagged[0] = 0x00u;
+        size_t packed = lux_mesh_pack_frame(
+            tagged + 1u, sizeof(tagged) - 1u,
+            _net_hash, _node_id, target_node,
+            LUX_DEFAULT_HOP_LIMIT, LUX_MESH_FLAG_ACK_REQ,
+            seq, symbol, micros(),
+            (uint8_t)LUX_TYPE_BYTES, data, (uint8_t)len
+        );
+        if (packed == 0u) {
+            if (cb_idx >= 0) memset(&_qos_cb_slots[cb_idx], 0, sizeof(_qos_cb_slots[cb_idx]));
+            return LUX_ERR_OVERFLOW;
+        }
+        tagged_len = 1u + packed;
+    } else {
+        tagged[0] = 0x01u;
+        tagged[1] = (uint8_t)(symbol & 0xFFu);
+        tagged[2] = (uint8_t)((symbol >> 8) & 0xFFu);
+        if (len > 0u) {
+            memcpy(tagged + 3u, data, len);
+        }
+        tagged_len = 3u + len;
+    }
+
+    lux_status_t st = lux_qos_send(&_qos_mgr, target_node, seq, LUX_QOS_ACK_RETRY,
+                                   tagged, tagged_len, now);
+    if (st != LUX_OK && cb_idx >= 0) {
+        memset(&_qos_cb_slots[cb_idx], 0, sizeof(_qos_cb_slots[cb_idx]));
+    }
+    return st;
 }
 
 void LuxClass::handleAuthSymbol(uint16_t src_node, uint16_t symbol,
@@ -871,11 +1100,13 @@ lux_status_t LuxClass::tick() {
         if (action & LUX_INGEST_LOCAL) {
             uint16_t sym = parsed.inner.symbol_id;
 
-            // 3a. Auth handshake frames are always processed by the handshake engine
+            // 3a. Auth handshake & QoS ACK frames are always processed immediately
             if (sym == LUX_SYM_AUTH_CHALLENGE ||
                 sym == LUX_SYM_AUTH_RESPONSE ||
                 sym == LUX_SYM_AUTH_ACK) {
                 handleAuthSymbol(parsed.env.src_node, sym, payload_ptr, payload_len, now);
+            } else if (sym == LUX_SYM_QOS_ACK) {
+                (void)lux_qos_on_ack_payload(&_qos_mgr, parsed.env.src_node, payload_ptr, payload_len);
             } else if (sym == LUX_SYM_HEARTBEAT || sym == LUX_SYM_BORDER_KNOCK) {
                 // Discovery / straggler knock: trigger challenge if peer not yet authenticated
                 if (sym == LUX_SYM_BORDER_KNOCK && _border_locked) {
@@ -930,7 +1161,32 @@ lux_status_t LuxClass::tick() {
                         syncFailoverLocalAvailability();
                     }
 
-                    dispatchMessage(parsed.env.src_node, sym, payload_ptr, payload_len);
+                    if (sym == LUX_SYM_FRAG) {
+                        uint8_t reasm_buf[LUX_FRAG_MAX_MSG_SIZE];
+                        size_t reasm_len = 0u;
+                        uint16_t rx_mtu = effectiveFragMtu(_transports[i]->id);
+                        lux_frag_reasm_status_t fst = lux_frag_reasm_feed(
+                            &_frag_reasm, parsed.env.src_node, rx_mtu,
+                            payload_ptr, payload_len, now,
+                            reasm_buf, sizeof(reasm_buf), &reasm_len
+                        );
+                        if (fst == LUX_FRAG_REASM_COMPLETE && reasm_len >= 2u) {
+                            if ((parsed.env.flags & LUX_MESH_FLAG_ACK_REQ) &&
+                                parsed.env.dst_node == _node_id) {
+                                sendQosAck(parsed.env.src_node, parsed.inner.seq_num);
+                            }
+                            uint16_t orig_sym = (uint16_t)((uint16_t)reasm_buf[0] |
+                                                           ((uint16_t)reasm_buf[1] << 8));
+                            dispatchMessage(parsed.env.src_node, orig_sym,
+                                            reasm_buf + 2u, (uint8_t)(reasm_len - 2u));
+                        }
+                    } else {
+                        if ((parsed.env.flags & LUX_MESH_FLAG_ACK_REQ) &&
+                            parsed.env.dst_node == _node_id) {
+                            sendQosAck(parsed.env.src_node, parsed.inner.seq_num);
+                        }
+                        dispatchMessage(parsed.env.src_node, sym, payload_ptr, payload_len);
+                    }
                 }
             }
         }
@@ -945,11 +1201,13 @@ lux_status_t LuxClass::tick() {
         }
     }
 
-    // 4. Prune dead peers, expire stale auth sessions, and tick failover state machine
+    // 4. Prune dead peers, expire stale auth/frag state, tick failover & QoS retries
     pruneDeadPeers();
     if (_auth_enabled) {
         lux_auth_prune_expired(&_auth_ctx, now);
     }
+    lux_frag_reasm_gc(&_frag_reasm, now);
+    lux_qos_tick(&_qos_mgr, now);
     syncFailoverLocalAvailability();
     lux_failover_tick(&_failover_mgr, now);
 

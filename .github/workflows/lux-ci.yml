@@ -1,0 +1,120 @@
+name: Lux CI
+
+on:
+  push:
+    branches:
+      - master
+      - main
+  pull_request:
+    branches:
+      - master
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  host-tests:
+    name: Host C++17 Unit Tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install GCC and G++
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc g++
+          gcc --version
+          g++ --version
+
+      - name: Compile and run host C++17 unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build/lux_host
+
+          # Compile C core library with gcc (C11)
+          gcc -std=c11 -Wall -Wextra -Werror \
+            -Isrc \
+            -c src/lux/lux.c \
+            -o build/lux_host/lux.o
+
+          # Core C++17 sources matching tests/run_tests.ps1
+          CPP_SOURCES=(
+            src/lux/mesh.cpp
+            src/lux/auth.cpp
+            src/lux/failover.cpp
+            src/lux/transports/transport_lora.cpp
+            src/lux/transports/transport_ble.cpp
+            lux-mesh/src/lux_mesh.cpp
+          )
+
+          # Include optional frag/qos modules when present
+          for optional in src/lux/frag.cpp src/lux/qos.cpp; do
+            if [ -f "$optional" ]; then
+              echo "Including optional source: $optional"
+              CPP_SOURCES+=("$optional")
+            else
+              echo "Optional source not present yet (skipping): $optional"
+            fi
+          done
+
+          # Dynamically discover all host test translation units (includes test_main.cpp)
+          shopt -s nullglob
+          TEST_SOURCES=(tests/test_*.cpp)
+          shopt -u nullglob
+
+          if [ "${#TEST_SOURCES[@]}" -eq 0 ]; then
+            echo "::error::No host unit test files matched tests/test_*.cpp"
+            exit 1
+          fi
+
+          echo "Discovered test sources: ${TEST_SOURCES[*]}"
+
+          g++ -std=c++17 -Wall -Wextra -Werror \
+            -Isrc -Ilux-mesh/include -Itests \
+            "${CPP_SOURCES[@]}" "${TEST_SOURCES[@]}" build/lux_host/lux.o \
+            -o build/lux_host/lux_unit_tests
+
+          ./build/lux_host/lux_unit_tests
+
+  arduino-compile:
+    name: Arduino Compile Verification
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Arduino CLI
+        uses: arduino/setup-arduino-cli@v2
+
+      - name: Configure board manager URLs and install cores & libraries
+        shell: bash
+        run: |
+          set -euo pipefail
+          arduino-cli config init
+          arduino-cli config add board_manager.additional_urls \
+            https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli config add board_manager.additional_urls \
+            https://adafruit.github.io/arduino-board-index/package_adafruit_index.json
+
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32
+          arduino-cli core install adafruit:nrf52
+          arduino-cli lib install "NimBLE-Arduino"
+
+      - name: Compile 15_MeshClueNode (adafruit:nrf52:cluenrf52840)
+        run: arduino-cli compile --fqbn adafruit:nrf52:cluenrf52840 --library "$PWD" examples/15_MeshClueNode
+
+      - name: Compile 17_MeshESP32DevKitNode (esp32:esp32:esp32)
+        run: arduino-cli compile --fqbn esp32:esp32:esp32 --library "$PWD" examples/17_MeshESP32DevKitNode
+
+      - name: Compile 18_MeshESP32S3Node (esp32:esp32:esp32s3)
+        run: arduino-cli compile --fqbn esp32:esp32:esp32s3 --library "$PWD" examples/18_MeshESP32S3Node

@@ -14,7 +14,15 @@
 #include "lux/transport.h"
 #include "lux/auth.h"
 #include "lux/failover.h"
+#include "lux/frag.h"
+#include "lux/qos.h"
 #include "lux/transports/transport_lora.h"
+
+/* Mesh envelope flag bit (upper nibble [7:4] of lux_mesh_envelope_t.flags) */
+#define LUX_MESH_FLAG_ACK_REQ 0x10u
+
+/* Completion callback for Lux.sendReliable() */
+typedef lux_qos_complete_fn lux_qos_done_cb_t;
 
 class LuxClass {
 public:
@@ -71,6 +79,16 @@ public:
     }
     bool registerLoRaRadio(const lux_lora_radio_ops_t *ops, void *user_ctx,
                            const lux_lora_config_t *cfg = nullptr);
+
+    /* ── Reliable Delivery (QoS ACK_RETRY + Fragmentation) API ───────── */
+    lux_status_t sendReliable(uint16_t target_node,
+                              uint16_t symbol,
+                              const uint8_t *data,
+                              uint16_t len,
+                              lux_qos_done_cb_t cb = nullptr,
+                              void *cb_ctx = nullptr);
+    void         setQosConfig(const lux_qos_config_t &cfg);
+    uint8_t      getInflightCount() const { return lux_qos_inflight_count(&_qos_mgr); }
 
     /* ── Mesh Messaging (Unicast & Broadcast) ────────────────────────── */
     lux_status_t send(uint16_t target_node, uint16_t symbol, uint8_t val);
@@ -206,6 +224,16 @@ private:
     uint8_t            _psk_buf[LUX_AUTH_MAX_PSK_LEN];
     size_t             _psk_len;
     lux_failover_mgr_t _failover_mgr;
+    lux_frag_reassembler_t _frag_reasm;
+    lux_qos_mgr_t      _qos_mgr;
+    struct QosCbSlot {
+        bool              in_use;
+        uint16_t          dst_peer;
+        uint16_t          seq_num;
+        lux_qos_done_cb_t cb;
+        void             *ctx;
+    };
+    QosCbSlot          _qos_cb_slots[LUX_QOS_MAX_INFLIGHT];
     lux_transport_t   *_transports[LUX_MAX_TRANSPORTS];
     uint8_t            _transport_count;
 
@@ -232,8 +260,15 @@ private:
     lux_transport_t* findTransportById(lux_transport_id_t id) const;
     void syncFailoverLocalAvailability();
     void handleAuthSymbol(uint16_t src_node, uint16_t symbol, const uint8_t *payload, uint8_t len, uint32_t now_ms);
+    uint16_t effectiveFragMtu(lux_transport_id_t id) const;
+    lux_transport_id_t selectUnicastTransport(uint16_t dst_node, const uint8_t *packet, size_t total_len) const;
+    void sendQosAck(uint16_t target_node, uint16_t seq_num);
     void printDebugFrame(bool is_rx, uint16_t src, uint16_t dst, uint16_t sym, uint8_t type, const uint8_t *payload, uint8_t len, lux_transport_id_t transport_id, uint8_t hop, bool crc_ok);
 
+    static bool         qosEmitCallback(uint16_t dst_peer, uint16_t seq_num, lux_qos_t qos,
+                                        const uint8_t *frame, size_t frame_len, void *user_ctx);
+    static void         qosCompleteCallback(uint16_t dst_peer, uint16_t seq_num,
+                                            lux_qos_result_t result, uint8_t attempts, void *user_ctx);
     static lux_status_t streamWriteCallback(const uint8_t *buf, size_t len, void *ctx);
     static uint32_t     arduinoMicrosSource();
 };

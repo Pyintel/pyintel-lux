@@ -29,6 +29,8 @@ $sources = @(
     "$RepoRoot\src\lux\mesh.cpp",
     "$RepoRoot\src\lux\auth.cpp",
     "$RepoRoot\src\lux\failover.cpp",
+    "$RepoRoot\src\lux\frag.cpp",
+    "$RepoRoot\src\lux\qos.cpp",
     "$RepoRoot\src\lux\transports\transport_lora.cpp",
     "$RepoRoot\src\lux\transports\transport_ble.cpp",
     "$RepoRoot\lux-mesh\src\lux_mesh.cpp",
@@ -36,7 +38,8 @@ $sources = @(
     "$PSScriptRoot\test_mesh_crc_dedup.cpp",
     "$PSScriptRoot\test_auth.cpp",
     "$PSScriptRoot\test_failover_lora.cpp",
-    "$PSScriptRoot\test_ble_framing.cpp"
+    "$PSScriptRoot\test_ble_framing.cpp",
+    "$PSScriptRoot\test_frag_qos.cpp"
 )
 
 $quotedSources = ($sources | ForEach-Object { "`"$_`"" }) -join " "

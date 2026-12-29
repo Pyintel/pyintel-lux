@@ -32,6 +32,8 @@ extern "C" {
 #define LUX_SYM_AUTH_CHALLENGE   0x000A
 #define LUX_SYM_AUTH_RESPONSE    0x000B
 #define LUX_SYM_AUTH_ACK         0x000C
+#define LUX_SYM_FRAG             0x000E   /* 0x000D is LUX_SYM_AUTH_REJECT in auth.h */
+#define LUX_SYM_QOS_ACK          0x000F
 
 /* ── Reserved system command IDs (Apex Studio Control) ──────────────── */
 #define LUX_CMD_PIN_MODE         0x0010
